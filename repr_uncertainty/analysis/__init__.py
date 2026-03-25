@@ -23,4 +23,10 @@ from .perturbation_analysis import (
     build_delta_h_reference_distribution,
     reweight_rank_correlations,
     _load_delta_curv_ent,
+    compare_deltaC_distributions,
+    load_curvature_change,
+    load_entropy_change,
+    query_experiments,
+    dose_match_within_sentence,
+    coupling_after_dose_match,
 )

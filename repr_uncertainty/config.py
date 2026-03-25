@@ -37,6 +37,10 @@ class ExperimentConfig:
     output_dir: str = field(default_factory=_output_dir)
     hf_cache_dir: str = field(default_factory=_hf_cache)
     device: str = "cuda"
+    seq_length: Optional[int] = None
+    seed: Optional[int] = 42
+    save_perturbation_vectors: bool = True
+    rank_corr_top_k: Optional[int] = None
     collect_all_layer_curvatures: bool = False
     normalize_by_diff: bool = False
     no_normalization: bool = False

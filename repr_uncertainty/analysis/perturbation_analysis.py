@@ -2449,3 +2449,271 @@ def _bootstrap_ci_numpy(data: np.ndarray, n_bootstrap: int, ci: float) -> Tuple[
         means[i] = np.mean(sample)
     alpha = (1 - ci) / 2
     return float(np.percentile(means, alpha * 100)), float(np.percentile(means, (1 - alpha) * 100))
+
+
+# ============================================================================
+# Distribution comparison utilities
+# ============================================================================
+
+def _wasserstein_1_equal_n(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """1D Wasserstein-1 distance for equal-length samples along last dim."""
+    xs = torch.sort(x, dim=-1).values
+    ys = torch.sort(y, dim=-1).values
+    return (xs - ys).abs().mean(dim=-1)
+
+
+def compare_deltaC_distributions(
+    dc_type: torch.Tensor,
+    dc_rand: torch.Tensor,
+    *,
+    B_perm: int = 2000,
+    B_boot: int = 2000,
+    alpha: float = 0.05,
+    seed: Optional[int] = 0,
+    device: Optional[torch.device] = None,
+) -> Dict:
+    """Compare per-sample delta-C distributions between a perturbation type and random baseline.
+
+    Args:
+        dc_type, dc_rand: (S, N) tensors.
+
+    Returns:
+        dict with w1_per_sample, w1_mean, w1_mean_ci, p_perm, null_means, boot_means.
+    """
+    if device is None:
+        device = dc_type.device
+    dc_type = dc_type.to(device=device, dtype=torch.float32)
+    dc_rand = dc_rand.to(device=device, dtype=torch.float32)
+    assert dc_type.shape == dc_rand.shape
+
+    S, N = dc_type.shape
+    if seed is not None:
+        torch.manual_seed(seed)
+
+    w1_per_sample = _wasserstein_1_equal_n(dc_type, dc_rand)
+    w1_mean = w1_per_sample.mean()
+
+    idx_boot = torch.randint(0, S, (B_boot, S), device=device)
+    boot_means = w1_per_sample[idx_boot].mean(dim=1)
+    lo = torch.quantile(boot_means, alpha / 2)
+    hi = torch.quantile(boot_means, 1 - alpha / 2)
+
+    pool = torch.cat([dc_type, dc_rand], dim=1)
+    null_means = torch.empty(B_perm, device=device)
+    base = torch.arange(2 * N, device=device)
+
+    for b in range(B_perm):
+        perm_idx = torch.stack([base[torch.randperm(2 * N, device=device)] for _ in range(S)], dim=0)
+        A = pool.gather(dim=1, index=perm_idx[:, :N])
+        B_t = pool.gather(dim=1, index=perm_idx[:, N:])
+        null_means[b] = _wasserstein_1_equal_n(A, B_t).mean()
+
+    p_perm = (1 + (null_means >= w1_mean).sum().item()) / (B_perm + 1)
+
+    return {
+        "w1_per_sample": w1_per_sample.detach().cpu(),
+        "w1_mean": float(w1_mean.item()),
+        "w1_mean_ci": (float(lo.item()), float(hi.item())),
+        "p_perm": float(p_perm),
+        "null_means": null_means.detach().cpu(),
+        "boot_means": boot_means.detach().cpu(),
+    }
+
+
+def load_curvature_change(
+    model_name: str, data_name: str, perturbation_type: str,
+    layer: int, token: int, magnitude: float, num_pcs: int,
+    output_dir: str = None, extreme_selection: dict = None,
+):
+    """Load experiment results and compute curvature change relative to baseline."""
+    if output_dir is None:
+        output_dir = DEFAULT_OUTPUT_DIR
+    result = load_experiment_result(
+        output_dir, model_name, data_name, perturbation_type,
+        layer, token, magnitude, num_pcs,
+    )
+    curvatures = result["curvatures"]
+    context_curvatures = np.mean(curvatures[:, :, 3:5], axis=2).T
+
+    base_path = _data_dir()
+    with open(f"{base_path}/{data_name}/{model_name}_curvatures.pkl", "rb") as f:
+        original_curvatures = pickle.load(f)
+    original_curvatures = original_curvatures[:curvatures.shape[1]]
+    original_context_curvatures = np.array([
+        np.mean(original_curvatures[i][layer][token-2:token+2])
+        for i in range(len(original_curvatures))
+    ])
+    curve_change = context_curvatures - np.expand_dims(original_context_curvatures, axis=1)
+
+    if extreme_selection is not None:
+        k = extreme_selection["k"]
+        if extreme_selection["mode"] == "tails_topk":
+            idx = np.argpartition(-np.abs(curve_change), k-1, axis=1)[:, :k]
+        elif extreme_selection["mode"] == "tails_bottomk":
+            idx = np.argpartition(np.abs(curve_change), k-1, axis=1)[:, :k]
+        else:
+            raise ValueError(f"Unknown mode: {extreme_selection['mode']}")
+        row_indices = np.arange(curve_change.shape[0])[:, None]
+        curve_change = curve_change[row_indices, idx]
+    return curve_change
+
+
+def load_entropy_change(
+    model_name: str, data_name: str, perturbation_type: str,
+    layer: int, token: int, magnitude: float, num_pcs: int,
+    output_dir: str = None, extreme_selection: dict = None,
+):
+    """Load experiment results and compute entropy change relative to baseline."""
+    if output_dir is None:
+        output_dir = DEFAULT_OUTPUT_DIR
+    result = load_experiment_result(
+        output_dir, model_name, data_name, perturbation_type,
+        layer, token, magnitude, num_pcs,
+    )
+    entropies = result["entropies"][:, :, token]
+
+    base_path = _data_dir()
+    with open(f"{base_path}/{data_name}/{model_name}_entropies.pkl", "rb") as f:
+        original_entropies = pickle.load(f)
+    original_context_entropies = np.array([
+        original_entropies[i][token] for i in range(entropies.shape[1])
+    ])
+    return entropies.T - np.expand_dims(original_context_entropies, axis=1)
+
+
+def query_experiments(output_dir: str = None, **filters):
+    """Query experiment index for matching experiments."""
+    import json
+    if output_dir is None:
+        output_dir = DEFAULT_OUTPUT_DIR
+    index_path = os.path.join(output_dir, "experiment_index.json")
+    if not os.path.exists(index_path):
+        return []
+    with open(index_path, "r") as f:
+        index = json.load(f)
+    experiments = index.get("experiments", [])
+    field_mapping = {
+        "perturb_token": "token", "perturb_layer": "layer",
+        "perturb_magnitude": "magnitude", "perturbation_type": "perturbation_type",
+    }
+    results = []
+    for exp in experiments:
+        match = True
+        for key, value in filters.items():
+            field = field_mapping.get(key, key)
+            if field in exp and exp[field] != value:
+                match = False
+                break
+        if match:
+            results.append(exp)
+    return results
+
+
+# ============================================================================
+# Dose matching
+# ============================================================================
+
+@torch.no_grad()
+def dose_match_within_sentence(
+    dC_ref: torch.Tensor, dH_ref: torch.Tensor,
+    dC_alt: torch.Tensor, dH_alt: torch.Tensor,
+    *, num_qbins: int = 20, per_bin_cap: Optional[int] = None,
+    use_abs: bool = True, seed: int = 0, min_per_sentence: int = 30,
+) -> Dict:
+    """Dose-match alt to ref by matching per-sentence |delta-C| distributions.
+
+    Returns matched subsets with equal perturbation counts per sentence.
+    """
+    assert dC_ref.shape[1] == dC_alt.shape[1]
+    device = dC_ref.device
+    g = torch.Generator(device=device).manual_seed(seed)
+    Gref, N = dC_ref.shape
+    x_ref_all = dC_ref.abs() if use_abs else dC_ref
+    x_alt_all = dC_alt.abs() if use_abs else dC_alt
+
+    q = torch.linspace(0.0, 1.0, steps=num_qbins + 1, device=device, dtype=dC_ref.dtype)
+    ref_idx_list, alt_idx_list, kept_sents, k_counts = [], [], [], []
+
+    for i in range(N):
+        x_ref = x_ref_all[:, i]
+        x_alt = x_alt_all[:, i]
+        ref_valid = ~torch.isnan(x_ref)
+        alt_valid = ~torch.isnan(x_alt)
+        if ref_valid.sum() < num_qbins + 5 or alt_valid.sum() < num_qbins + 5:
+            continue
+
+        x_ref_v = x_ref[ref_valid]
+        x_alt_v = x_alt[alt_valid]
+        ref_ids = torch.nonzero(ref_valid, as_tuple=False).squeeze(1)
+        alt_ids = torch.nonzero(alt_valid, as_tuple=False).squeeze(1)
+        edges = torch.quantile(x_ref_v, q)
+
+        ref_take, alt_take = [], []
+        for b in range(num_qbins):
+            lo, hi = edges[b], edges[b + 1]
+            if b < num_qbins - 1:
+                ref_mask = (x_ref_v >= lo) & (x_ref_v < hi)
+                alt_mask = (x_alt_v >= lo) & (x_alt_v < hi)
+            else:
+                ref_mask = (x_ref_v >= lo) & (x_ref_v <= hi)
+                alt_mask = (x_alt_v >= lo) & (x_alt_v <= hi)
+            ref_bin = torch.nonzero(ref_mask, as_tuple=False).squeeze(1)
+            alt_bin = torch.nonzero(alt_mask, as_tuple=False).squeeze(1)
+            if ref_bin.numel() == 0 or alt_bin.numel() == 0:
+                continue
+            m = min(ref_bin.numel(), alt_bin.numel())
+            if per_bin_cap is not None:
+                m = min(m, per_bin_cap)
+            ref_perm = torch.randperm(ref_bin.numel(), generator=g, device=device)[:m]
+            alt_perm = torch.randperm(alt_bin.numel(), generator=g, device=device)[:m]
+            ref_take.append(ref_ids[ref_bin[ref_perm]])
+            alt_take.append(alt_ids[alt_bin[alt_perm]])
+
+        if not ref_take:
+            continue
+        ref_take = torch.cat(ref_take)
+        alt_take = torch.cat(alt_take)
+        K = min(ref_take.numel(), alt_take.numel())
+        if K < min_per_sentence:
+            continue
+        ref_idx_list.append(ref_take[:K])
+        alt_idx_list.append(alt_take[:K])
+        kept_sents.append(i)
+        k_counts.append(K)
+
+    if not kept_sents:
+        raise RuntimeError("No sentences survived dose matching.")
+
+    kept_sents = torch.tensor(kept_sents, device=device, dtype=torch.long)
+    k_counts = torch.tensor(k_counts, device=device, dtype=torch.long)
+    Kmin = int(k_counts.min().item())
+    M = kept_sents.numel()
+
+    ref_idx = torch.stack([ref_idx_list[j][:Kmin] for j in range(M)], dim=1)
+    alt_idx = torch.stack([alt_idx_list[j][:Kmin] for j in range(M)], dim=1)
+    cols = torch.arange(M, device=device).unsqueeze(0).expand(Kmin, M)
+
+    return {
+        "dC_ref_m": dC_ref[:, kept_sents][ref_idx, cols],
+        "dH_ref_m": dH_ref[:, kept_sents][ref_idx, cols],
+        "dC_alt_m": dC_alt[:, kept_sents][alt_idx, cols],
+        "dH_alt_m": dH_alt[:, kept_sents][alt_idx, cols],
+        "sent_idx": kept_sents, "k_per_sentence": k_counts,
+        "K_used": Kmin, "num_qbins": num_qbins, "use_abs": use_abs,
+    }
+
+
+@torch.no_grad()
+def coupling_after_dose_match(
+    dC_ref, dH_ref, dC_alt, dH_alt, *,
+    num_qbins=20, per_bin_cap=None, use_abs=True, seed=0, min_per_sentence=30,
+):
+    """Dose match alt to ref, then compute per-sentence coupling stats on matched subsets."""
+    match = dose_match_within_sentence(
+        dC_ref, dH_ref, dC_alt, dH_alt,
+        num_qbins=num_qbins, per_bin_cap=per_bin_cap,
+        use_abs=use_abs, seed=seed, min_per_sentence=min_per_sentence,
+    )
+    slopes_ref, r_ref = per_sentence_stats(match["dC_ref_m"], match["dH_ref_m"])
+    slopes_alt, r_alt = per_sentence_stats(match["dC_alt_m"], match["dH_alt_m"])
+    return match, (slopes_ref, r_ref), (slopes_alt, r_alt)

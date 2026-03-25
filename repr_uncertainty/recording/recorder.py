@@ -550,6 +550,267 @@ def save_embeddings_curvature(model, tokenized, model_name, data_name,
     return curvatures
 
 
+def compute_discrete_second_differences(trajectory, h=1.0):
+    """Compute discrete second differences for a trajectory.
+
+    Args:
+        trajectory: (N, d) array of points.
+        h: spacing between points.
+
+    Returns:
+        smoothness: (N-2,) array of scaled second-difference norms.
+    """
+    N, d = trajectory.shape
+    if N < 3:
+        raise ValueError("Trajectory must have at least 3 points.")
+    second_diff = (trajectory[2:] - 2 * trajectory[1:-1] + trajectory[:-2]) / (h ** 2)
+    norms = np.linalg.norm(second_diff, axis=1)
+    n_min = np.min(norms)
+    n_max = np.max(norms)
+    scaled = []
+    for v, norm in zip(second_diff, norms):
+        if norm == 0:
+            scaled.append(v)
+        else:
+            s = (norm - n_min) / (n_max - n_min) if n_max > n_min else 0
+            scaled.append(s * (v / norm))
+    return np.linalg.norm(scaled, axis=1) ** 2
+
+
+def save_second_differences(model, tokenized_sentences, model_name, data_name,
+                             save=True, base_path=".", device="cuda", batch_size=128):
+    filepath = f"{base_path}/{data_name}/{model_name}_second_differences.pkl"
+    print(f"Saving second differences to {filepath}")
+    activations = np.array(compute_model_activations(model, tokenized_sentences["input_ids"], device))
+    second_differences = np.zeros((activations.shape[0], activations.shape[1], activations.shape[2]-2))
+    for i in range(activations.shape[0]):
+        for j in range(activations.shape[1]):
+            second_differences[i, j] = compute_discrete_second_differences(activations[i, j])
+    if save:
+        safe_pickle_dump(second_differences, filepath)
+    del activations, second_differences
+    torch.cuda.empty_cache()
+    return None
+
+
+def save_sobolev_norms(model, tokenized_sentences, model_name, data_name,
+                        save=True, base_path=".", device="cuda", batch_size=128):
+    from scipy.interpolate import UnivariateSpline
+    from scipy.integrate import cumulative_trapezoid
+
+    def _compute_sobolev_norm_per_position(trajectory, t=None):
+        N, d = trajectory.shape
+        if t is None:
+            t = np.linspace(0, 1, N)
+        total_cum_norm = np.zeros(N)
+        for j in range(d):
+            f = UnivariateSpline(t, trajectory[:, j], s=0)
+            f_prime = f.derivative(n=1)
+            f_double = f.derivative(n=2)
+            integrand = f(t)**2 + f_prime(t)**2 + f_double(t)**2
+            cum_integral = cumulative_trapezoid(integrand, t, initial=0)
+            total_cum_norm += cum_integral
+        return total_cum_norm
+
+    filepath = f"{base_path}/{data_name}/{model_name}_sobolev_norms.pkl"
+    print(f"Saving sobolev norms to {filepath}")
+    activations = np.array(compute_model_activations(model, tokenized_sentences["input_ids"][:100], device))
+    sobolev_norms = np.zeros((activations.shape[0], activations.shape[1], activations.shape[2]))
+    for i in tqdm(range(activations.shape[0])):
+        for j in range(activations.shape[1]):
+            sobolev_norms[i, j] = _compute_sobolev_norm_per_position(activations[i, j])
+    if save:
+        safe_pickle_dump(sobolev_norms, filepath)
+    del activations, sobolev_norms
+    torch.cuda.empty_cache()
+    return None
+
+
+def generate_and_save_gen_data(model, model_name, tokenizer, data_name, gen_type,
+                                num_samples=5000, max_new_tokens=20,
+                                save=True, base_path=".", device="cuda", batch_size=128):
+    """Generate continuations from a model and save as tokenized data."""
+    from ..data import load_data as _load_data
+    sentences, _ = _load_data(data_name, tokenizer, num_samples=num_samples, data_dir=base_path)
+    starting_tokens = tokenizer.batch_encode_plus(sentences, padding=True, return_tensors="pt")["input_ids"][:, :5].to(device)
+    continuations = []
+    for i in tqdm(range(0, num_samples, batch_size)):
+        batch = starting_tokens[i:i+batch_size]
+        try:
+            if gen_type == "beam":
+                continuations.append(model.generate(batch, attention_mask=None, max_new_tokens=max_new_tokens,
+                                                     return_dict_in_generate=False, num_beams=5,
+                                                     pad_token_id=tokenizer.eos_token_id).cpu())
+            elif gen_type == "sample":
+                continuations.append(model.generate(batch, attention_mask=None, max_new_tokens=max_new_tokens,
+                                                     return_dict_in_generate=False, do_sample=True, top_k=50,
+                                                     pad_token_id=tokenizer.eos_token_id).cpu())
+            elif gen_type == "greedy":
+                continuations.append(model.generate(batch, attention_mask=None, max_new_tokens=max_new_tokens,
+                                                     return_dict_in_generate=False,
+                                                     pad_token_id=tokenizer.eos_token_id).cpu())
+        except Exception:
+            print(f"Error generating for batch {i}")
+        torch.cuda.empty_cache()
+    continuations = torch.cat(continuations, dim=0)
+    attention_mask = torch.ones_like(continuations)
+    tokenized_sentences = {"input_ids": continuations, "attention_mask": attention_mask}
+    if save:
+        safe_pickle_dump(tokenized_sentences, f"{base_path}/datasets/{model_name}_{data_name}_{gen_type}_gen_data.pkl")
+    return tokenized_sentences
+
+
+def approximate_marginal_token_probabilities(model, tokenizer, model_name,
+                                               max_length=30, num_samples=1000,
+                                               plot_interval=50, save=True,
+                                               base_path=".", device="cuda"):
+    """Approximate marginal token probabilities by sampling from the model."""
+    vocab_size = model.config.vocab_size
+    accumulated_probs = np.zeros(vocab_size)
+    total_num_probs = 0
+
+    for i in tqdm(range(num_samples)):
+        bos_id = tokenizer.bos_token_id
+        input_ids = torch.tensor([bos_id]).unsqueeze(0).to(device)
+        try:
+            sentence_ids = model.generate(input_ids, max_new_tokens=max_length,
+                                           pad_token_id=tokenizer.eos_token_id,
+                                           do_sample=True, top_k=1000)
+        except Exception:
+            continue
+        with torch.no_grad():
+            logits = model(sentence_ids).logits.float()
+            probs = torch.softmax(logits, dim=-1)[0]
+        accumulated_probs += probs.sum(dim=0).cpu().numpy()
+        total_num_probs += probs.shape[0]
+        del sentence_ids, logits, probs
+        torch.cuda.empty_cache()
+
+    final_probs = accumulated_probs / total_num_probs
+    total_prob = np.sum(final_probs)
+    if not np.isclose(total_prob, 1.0, atol=1e-5):
+        final_probs = final_probs / total_prob
+    if save:
+        os.makedirs(f"{base_path}/marginal_probs", exist_ok=True)
+        safe_pickle_dump(final_probs, f"{base_path}/marginal_probs/{model_name}.pkl")
+    return final_probs
+
+
+def approximate_bigram_token_probabilities(model, tokenizer, model_name,
+                                             max_length=30, num_samples=1000,
+                                             plot_interval=50, save=True,
+                                             base_path=".", device="cuda"):
+    """Approximate bigram probabilities by sampling from the model."""
+    vocab_size = model.config.vocab_size
+    bigram_counts = np.zeros((vocab_size, vocab_size))
+    total_pairs = 0
+
+    for i in tqdm(range(num_samples)):
+        bos_id = tokenizer.bos_token_id
+        input_ids = torch.tensor([bos_id]).unsqueeze(0).to(device)
+        try:
+            sentence_ids = model.generate(input_ids, max_new_tokens=max_length,
+                                           pad_token_id=tokenizer.eos_token_id,
+                                           do_sample=True, top_k=1000)
+        except Exception:
+            continue
+        token_pairs = sentence_ids[0, :-1], sentence_ids[0, 1:]
+        for prev_token, next_token in zip(token_pairs[0], token_pairs[1]):
+            bigram_counts[prev_token.item(), next_token.item()] += 1
+            total_pairs += 1
+        del sentence_ids
+        torch.cuda.empty_cache()
+
+    bigram_probs = bigram_counts / total_pairs
+    if save:
+        os.makedirs(f"{base_path}/bigram_probs", exist_ok=True)
+        safe_pickle_dump(bigram_probs, f"{base_path}/bigram_probs/{model_name}.pkl")
+    return bigram_probs
+
+
+def save_bigram_probs_on_data(model, tokenized, model_name, data_name,
+                                save=True, base_path=".", batch_size=128):
+    filepath = f"{base_path}/{data_name}/{model_name}_bigram_probs.pkl"
+    with open(f"{base_path}/bigram_probs/{model_name}.pkl", "rb") as f:
+        bigram_probs = pickle.load(f)
+    token_bigram_probs = []
+    for i in tqdm(range(0, len(tokenized["input_ids"]), batch_size)):
+        batch_ids = tokenized["input_ids"][i:i+batch_size].numpy()
+        seq_len = tokenized["attention_mask"][i:i+batch_size].sum(dim=1).numpy()
+        for j in range(len(batch_ids)):
+            tokens = batch_ids[j, :seq_len[j]]
+            seq_bigram_probs = bigram_probs[tokens[:-1], tokens[1:]]
+            seq_bigram_probs = np.nan_to_num(seq_bigram_probs, nan=0)
+            token_bigram_probs.append(seq_bigram_probs)
+    if save:
+        os.makedirs(f"{base_path}/{data_name}", exist_ok=True)
+        safe_pickle_dump(token_bigram_probs, filepath)
+    return token_bigram_probs
+
+
+def approximate_token_entropies(model, tokenizer, model_name,
+                                  num_samples=1000, max_length=30,
+                                  plot_interval=50, save=True,
+                                  base_path=".", device="cuda"):
+    """Approximate average entropy after seeing each token type by sampling."""
+    vocab_size = model.config.vocab_size
+    entropy_sums = np.zeros(vocab_size, dtype=np.float64)
+    token_counts = np.zeros(vocab_size, dtype=np.int64)
+    bos_id = tokenizer.bos_token_id
+
+    model.eval()
+    with torch.no_grad():
+        for i in tqdm(range(num_samples), desc="Sampling"):
+            input_ids = torch.tensor([[bos_id]], device=device)
+            try:
+                gen_out = model.generate(input_ids, max_new_tokens=max_length,
+                                          pad_token_id=tokenizer.eos_token_id,
+                                          do_sample=True, top_k=1000,
+                                          return_dict_in_generate=True, output_scores=True)
+            except Exception:
+                continue
+            sequences = gen_out.sequences
+            scores = gen_out.scores
+            if not scores:
+                continue
+            for idx, step_logits in enumerate(scores):
+                logits = step_logits[0].float()
+                probs = F.softmax(logits, dim=-1).clamp(min=1e-12)
+                entropy = -(probs * torch.log(probs)).sum().item()
+                prefix_tok = sequences[0, idx].item()
+                entropy_sums[prefix_tok] += entropy
+                token_counts[prefix_tok] += 1
+
+    seen_mask = token_counts > 0
+    avg_entropies = np.zeros_like(entropy_sums)
+    if seen_mask.any():
+        avg_entropies[seen_mask] = entropy_sums[seen_mask] / token_counts[seen_mask]
+        avg_entropies[~seen_mask] = np.mean(avg_entropies[seen_mask])
+    if save:
+        os.makedirs(f"{base_path}/token_entropies", exist_ok=True)
+        safe_pickle_dump(avg_entropies, f"{base_path}/token_entropies/{model_name}.pkl")
+    return avg_entropies
+
+
+def save_token_entropies_on_data(model, tokenized, model_name, data_name,
+                                   save=True, base_path=".", batch_size=128):
+    filepath = f"{base_path}/{data_name}/{model_name}_token_entropies.pkl"
+    print(f"Saving token entropies to {filepath}")
+    with open(f"{base_path}/token_entropies/{model_name}.pkl", "rb") as f:
+        token_entropies = pickle.load(f)
+    sequence_entropies = []
+    for i in tqdm(range(0, len(tokenized["input_ids"]), batch_size)):
+        batch_ids = tokenized["input_ids"][i:i+batch_size].numpy()
+        seq_len = tokenized["attention_mask"][i:i+batch_size].sum(dim=1).numpy()
+        for j in range(len(batch_ids)):
+            tokens = batch_ids[j, :seq_len[j]]
+            sequence_entropies.append(token_entropies[tokens])
+    if save:
+        os.makedirs(f"{base_path}/{data_name}", exist_ok=True)
+        safe_pickle_dump(sequence_entropies, filepath)
+    return sequence_entropies
+
+
 # ---------------------------------------------------------------------------
 # FeatureRecorder class — wraps the above functions with config
 # ---------------------------------------------------------------------------

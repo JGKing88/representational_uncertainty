@@ -57,6 +57,8 @@ def main():
 
     print(f"Loading data: {cfg.data_name}")
     sentences, tokens = load_perturbation_data(cfg.data_name, tokenizer, num_samples=cfg.num_samples)
+    if cfg.seq_length is not None:
+        tokens = tokens[:, :cfg.seq_length]
     print(f"Tokens shape: {tokens.shape}")
 
     for perturb_layer in cfg.perturb_layers:

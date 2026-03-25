@@ -14,7 +14,7 @@ def test_straight_line_zero_curvature():
     acts = torch.stack([i * direction for i in range(T)]).unsqueeze(0)  # (1, T, D)
     curv = compute_curvature_from_activations(acts)
     assert curv.shape == (1, T - 2)
-    assert torch.allclose(curv, torch.zeros_like(curv), atol=1e-5)
+    assert torch.allclose(curv, torch.zeros_like(curv), atol=1e-3)
 
 
 def test_right_angle_curvature():

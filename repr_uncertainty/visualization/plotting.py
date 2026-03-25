@@ -523,3 +523,135 @@ class Visualizer:
         print(save_name)
         plt.savefig(f"{save_name}.eps")
         # return fig, all_results, (global_y_min, global_y_max)
+
+
+# ============================================================================
+# Perturbation-specific plotting (standalone functions)
+# ============================================================================
+
+PERTURBATION_COLORS = {
+    "rand": "#e41a1c",
+    "rand_space": "#377eb8",
+    "act_space": "#4daf4a",
+    "traj_space": "#984ea3",
+    "prev": "#ff7f00",
+    "prev_traj_space": "#ff1493",
+}
+
+PERTURBATION_ALPHAS = {
+    "rand": 0.4, "rand_space": 0.4, "act_space": 0.4,
+    "traj_space": 0.6, "prev": 0.6, "prev_traj_space": 1.0,
+}
+
+
+def plot_reweighted_correlation(result_dict, mode="unweighted", types=None, title=None):
+    """Plot correlation by layer and perturbation type from get_reweighted_correlation output."""
+    results = result_dict["results"]
+    layers = sorted(results.keys())
+
+    if types is None:
+        types_set = set()
+        for layer in layers:
+            types_set.update(results[layer].keys())
+        types = sorted(types_set)
+
+    data = {ptype: {"layers": [], "r": [], "r_lo": [], "r_hi": []} for ptype in types}
+    for layer in layers:
+        for ptype in types:
+            entry = results.get(layer, {}).get(ptype, None)
+            if entry is None:
+                continue
+            info = entry.get(mode, None)
+            if info is None:
+                continue
+            r = info["mean_r"]
+            r_lo, r_hi = info["ci"]
+            if r is not None and not np.isnan(r):
+                data[ptype]["layers"].append(layer)
+                data[ptype]["r"].append(r)
+                data[ptype]["r_lo"].append(r_lo)
+                data[ptype]["r_hi"].append(r_hi)
+
+    fig, ax = plt.subplots(figsize=(14, 6))
+    n_types = len(types)
+    dodge_width = 0.6
+    offsets = {ptype: -dodge_width / 2 + i * dodge_width / max(n_types - 1, 1)
+               for i, ptype in enumerate(types)}
+
+    for ptype in types:
+        if not data[ptype]["layers"]:
+            continue
+        layers_arr = np.array(data[ptype]["layers"]) + offsets[ptype]
+        r_arr = np.array(data[ptype]["r"])
+        r_lo_arr = np.array(data[ptype]["r_lo"])
+        r_hi_arr = np.array(data[ptype]["r_hi"])
+        yerr = [r_arr - r_lo_arr, r_hi_arr - r_arr]
+        ax.errorbar(layers_arr, r_arr, yerr=yerr, fmt='o',
+                    color=PERTURBATION_COLORS.get(ptype, "gray"),
+                    label=ptype, capsize=3, markersize=4,
+                    alpha=PERTURBATION_ALPHAS.get(ptype, 0.7))
+
+    ax.axhline(y=0, color='gray', linestyle='--', alpha=0.5)
+    for l in range(1, max(layers)):
+        ax.axvline(x=l - 0.5, color='lightgray', linestyle='-', alpha=0.4, linewidth=0.5)
+    ax.set_xlabel("Layer")
+    ax.set_ylabel("Correlation (r)")
+    ax.set_title(title or f"{mode.capitalize()} Correlation by Layer and Perturbation Type")
+    ax.legend(loc='best')
+    plt.tight_layout()
+    plt.show()
+    return fig
+
+
+def plot_eff_n_frac(result_dict, types=None, title=None):
+    """Plot effective sample fraction by layer and perturbation type."""
+    results = result_dict["results"]
+    layers = sorted(results.keys())
+
+    if types is None:
+        types_set = set()
+        for layer in layers:
+            types_set.update(results[layer].keys())
+        types = sorted(types_set)
+
+    data = {ptype: {"layers": [], "eff_n_frac": []} for ptype in types}
+    for layer in layers:
+        for ptype in types:
+            entry = results.get(layer, {}).get(ptype, None)
+            if entry is None:
+                continue
+            ws = entry.get("weight_stats", None)
+            if ws is None:
+                continue
+            val = ws.get("eff_n_frac", None)
+            if val is not None and not np.isnan(val):
+                data[ptype]["layers"].append(layer)
+                data[ptype]["eff_n_frac"].append(val)
+
+    fig, ax = plt.subplots(figsize=(14, 6))
+    n_types = len(types)
+    dodge_width = 0.6
+    offsets = {ptype: -dodge_width / 2 + i * dodge_width / max(n_types - 1, 1)
+               for i, ptype in enumerate(types)}
+
+    for ptype in types:
+        if not data[ptype]["layers"]:
+            continue
+        layers_arr = np.array(data[ptype]["layers"]) + offsets[ptype]
+        vals = np.array(data[ptype]["eff_n_frac"])
+        ax.plot(layers_arr, vals, 'o',
+                color=PERTURBATION_COLORS.get(ptype, "gray"),
+                label=ptype, markersize=4,
+                alpha=PERTURBATION_ALPHAS.get(ptype, 0.7))
+
+    for l in range(1, max(layers)):
+        ax.axvline(x=l - 0.5, color='lightgray', linestyle='-', alpha=0.4, linewidth=0.5)
+    ax.set_xlabel("Layer")
+    ax.set_ylabel("Effective Sample Fraction")
+    ax.set_title(title or "Effective Sample Fraction by Layer and Perturbation Type")
+    ax.set_ylim(0, 1.05)
+    ax.legend(loc='best')
+    ax.grid(axis='y', alpha=0.3)
+    plt.tight_layout()
+    plt.show()
+    return fig
