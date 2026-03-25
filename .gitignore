@@ -13,3 +13,6 @@ build/
 .env
 data/
 logs/
+launch_jupyter.sh
+run_script.sh
+jupyter.out
