@@ -1,0 +1,5 @@
+# Example feature recording config
+device: "auto"
+batch_size: 128
+max_tokens: 30
+max_ctx_length: 1000

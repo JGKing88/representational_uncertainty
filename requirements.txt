@@ -1,0 +1,11 @@
+torch
+numpy
+scipy
+matplotlib
+tqdm
+transformer_lens
+transformers
+datasets
+huggingface_hub
+pyyaml
+pytest

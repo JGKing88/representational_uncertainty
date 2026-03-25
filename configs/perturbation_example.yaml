@@ -1,0 +1,26 @@
+# Example perturbation experiment config
+model_name: "pythia-2.8b"
+data_name: "long_context_deps"
+num_samples: 5000
+
+perturbation_types:
+  - "traj_space"
+  - "rand"
+
+perturb_layers:
+  - 11
+  - 16
+
+perturb_token: 49
+perturb_magnitude: 0.2
+num_perturbations: 100
+num_pcs: 5
+
+batch_size: 64
+perturbation_batch_size: 16
+buffer: 5
+device: "cuda"
+
+collect_all_layer_curvatures: true
+normalize_by_diff: false
+no_normalization: false
